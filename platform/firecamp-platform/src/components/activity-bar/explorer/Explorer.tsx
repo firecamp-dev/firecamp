@@ -1,11 +1,12 @@
-import { FC, useCallback, useEffect, useRef } from 'react';
+import { FC, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { shallow } from 'zustand/shallow';
-import { RotateCw, Folder, FolderPlus, ArrowDown } from 'lucide-react';
+import { RotateCw, Folder, FolderPlus, ArrowDown, Search, X } from 'lucide-react';
 import {
   InteractionMode,
   Tree,
   TreeItem,
   TreeItemIndex,
+  TreeRef,
   UncontrolledTreeEnvironment,
 } from '@firecamp/ui/src/tree';
 import { ERequestTypes } from '@firecamp/types';
@@ -16,9 +17,11 @@ import {
   ToolBar,
   Empty,
   Button,
+  Input,
   ScrollArea,
 } from '@firecamp/ui';
 import { CollectionExplorerProvider } from './treeDataProvider';
+import { filterExplorerTree } from './filterExplorerTree';
 import treeRenderer from './treeItemRenderer';
 import { Regex } from '../../../constants';
 import { useWorkspaceStore } from '../../../store/workspace';
@@ -30,7 +33,7 @@ import useExplorerFacade from './useExplorerFacade';
 
 const Explorer: FC<any> = () => {
   const explorerTreeRef = useRef();
-  const treeRef = useRef();
+  const treeRef = useRef<TreeRef>(null);
   const { createCollectionPrompt } = platformContext.platform;
 
   const { workspace } = useWorkspaceStore(
@@ -63,16 +66,49 @@ const Explorer: FC<any> = () => {
   const { openImportTab } = useWorkspaceStore.getState();
 
   const { isProgressing, collections, folders, requests } = explorer;
+  const [search, setSearch] = useState('');
+  const normalizedSearch = search.trim().toLowerCase();
+  const isSearching = normalizedSearch.length > 0;
+  const filteredTree = useMemo(
+    () =>
+      filterExplorerTree({
+        collections,
+        folders,
+        requests,
+        rootOrders: workspace.__meta?.cOrders || [],
+        search,
+      }),
+    [collections, folders, requests, search, workspace.__meta?.cOrders]
+  );
+  const hasSearchResults = filteredTree.directMatchIds.length > 0;
+  const treeProjectionKey = useMemo(() => {
+    const getItemSignature = (item: any) => [
+      item.__ref.id,
+      item.name || item.__meta?.name,
+      item.__meta?.type,
+      item.method,
+      item.__meta?.fOrders || [],
+      item.__meta?.rOrders || [],
+    ];
+
+    return JSON.stringify([
+      normalizedSearch,
+      filteredTree.rootOrders,
+      filteredTree.collections.map(getItemSignature),
+      filteredTree.folders.map(getItemSignature),
+      filteredTree.requests.map(getItemSignature),
+    ]);
+  }, [filteredTree, normalizedSearch]);
 
   // console.log(explorer, "explorer")
 
   // console.log(folders, "folders....")
   const dataProvider = useRef(
     new CollectionExplorerProvider(
-      collections,
-      folders,
-      requests,
-      workspace.__meta?.cOrders || []
+      filteredTree.collections,
+      filteredTree.folders,
+      filteredTree.requests,
+      filteredTree.rootOrders
     )
   );
 
@@ -85,6 +121,50 @@ const Explorer: FC<any> = () => {
     registerTDP(dataProvider.current);
     return unRegisterTDP;
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const waitForTreeItem = async (itemId: TreeItemIndex) => {
+      for (let attempt = 0; attempt < 50; attempt++) {
+        if (cancelled || !treeRef.current) return false;
+        if (treeRef.current.treeEnvironmentContext.items[itemId]) return true;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      return false;
+    };
+
+    const applyFilteredTree = async () => {
+      await dataProvider.current.init(
+        filteredTree.collections,
+        filteredTree.folders,
+        filteredTree.requests,
+        filteredTree.rootOrders
+      );
+
+      if (cancelled || !isSearching || !treeRef.current) return;
+      const expandedItemIds = (
+        treeRef.current.treeEnvironmentContext.viewState[
+          'collections-explorer'
+        ]?.expandedItems || []
+      ).slice();
+
+      for (const path of filteredTree.expansionPaths) {
+        for (const itemId of path.slice(0, -1)) {
+          if (expandedItemIds.indexOf(itemId) >= 0) continue;
+          if (!(await waitForTreeItem(itemId)) || !treeRef.current) return;
+          treeRef.current.expandItem(itemId);
+          expandedItemIds.push(itemId);
+        }
+      }
+    };
+
+    void applyFilteredTree();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [filteredTree, isSearching]);
 
   const _onRenameItem = async (treeItem: TreeItem, name: string) => {
     let { data: item } = treeItem;
@@ -421,8 +501,45 @@ const Explorer: FC<any> = () => {
 
             return (
               <>
-                <ScrollArea>
+                <div className="px-2 pt-2">
+                  <Input
+                    aria-label="Search collections, folders, and endpoints"
+                    placeholder="Search collections, folders, and endpoints"
+                    icon={<Search strokeWidth={1.5} size={16} />}
+                    value={search}
+                    onChange={(event) => setSearch(event.currentTarget.value)}
+                    rightSection={
+                      search ? (
+                        <button
+                          type="button"
+                          aria-label="Clear explorer search"
+                          className="flex items-center justify-center"
+                          onClick={() => setSearch('')}
+                        >
+                          <X strokeWidth={1.5} size={16} />
+                        </button>
+                      ) : null
+                    }
+                    rightSectionWidth={32}
+                    classNames={{ root: '!mb-0' }}
+                  />
+                </div>
+                {isSearching && !hasSearchResults && (
+                  <div className="items-center">
+                    <Empty
+                      icon={<Search strokeWidth={1.5} size={40} />}
+                      title="No matching items"
+                      message="No collections, folders, or endpoints match your search."
+                    />
+                  </div>
+                )}
+                <ScrollArea
+                  classNames={{
+                    root: isSearching && !hasSearchResults ? 'hidden' : '',
+                  }}
+                >
                   <UncontrolledTreeEnvironment
+                    key={treeProjectionKey}
                     ref={explorerTreeRef}
                     keyboardBindings={{
                       // primaryAction: ['f3'],
@@ -465,13 +582,13 @@ const Explorer: FC<any> = () => {
                     }
                     // renderTreeContainer={({ children, containerProps }) => <div {...containerProps}>{children}</div>}
                     // renderItemsContainer={({ children, containerProps }) => <ul {...containerProps}>{children}</ul>}
-                    canRename
-                    canReorderItems
-                    canDragAndDrop
+                    canRename={!isSearching}
+                    canReorderItems={!isSearching}
+                    canDragAndDrop={!isSearching}
                     canDropOnFolder
                     canDropOnNonFolder
                     canDrag={(items) => {
-                      return true;
+                      return !isSearching;
                     }}
                     canDropAt={(items, target) => canDropAt(items[0], target)}
                     onStartRenamingItem={(a) => {
